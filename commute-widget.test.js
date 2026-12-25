@@ -37,7 +37,7 @@ async function run({ places = {}, here = TOKYO, respond, cache, family = "small"
     Script: { setWidget: (w) => (env.widget = w), complete() {} },
     Device: { systemVersion: () => ios },
     URLScheme: { forRunningScript: () => "scriptable:///run" },
-    Keychain: { contains: () => true, get: () => JSON.stringify(places), set() {} },
+    Keychain: { contains: (key) => key === "toy-scriptable.places", get: () => JSON.stringify(places), set() {} },
     FileManager: {
       local: () => ({
         cacheDirectory: () => "/cache",

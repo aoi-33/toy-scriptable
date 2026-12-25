@@ -39,7 +39,7 @@ async function run({ now = jst("2026-12-28T20:00"), home = SHINJUKU, here = TOKY
     console: { ...console, warn() {} },
     Script: { setWidget: (w) => (env.widget = w), complete() {} },
     URLScheme: { forRunningScript: () => "scriptable:///run" },
-    Keychain: { contains: () => Boolean(home), get: () => JSON.stringify({ home }) },
+    Keychain: { contains: (key) => key === "toy-scriptable.places" && Boolean(home), get: () => JSON.stringify({ home }) },
     FileManager: {
       local: () => ({
         cacheDirectory: () => "/cache", joinPath: (a, b) => `${a}/${b}`,

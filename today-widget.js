@@ -204,7 +204,7 @@ async function currentLocation() {
       throw new Error("位置情報の取得が時間切れです");
     }),
   ]);
-  return { lat: found.latitude, lon: found.longitude, at: Date.now() };
+  return { lat: found.latitude, lon: found.longitude, accuracy: found.horizontalAccuracy, at: Date.now() };
 }
 
 async function fetchJson(url) {
@@ -269,6 +269,7 @@ async function collect() {
   let located = true;
   try {
     cache.here = await currentLocation();
+    recording = recordLocation(cache.here);
   } catch (error) {
     console.warn(String(error));
     located = false;
@@ -303,6 +304,89 @@ async function collect() {
     console.warn(String(error));
   }
   return data;
+}
+
+// ---- 位置の記録（2つのウィジェットで同じ内容。直すときは両方直す） ----
+
+const TRACKER_KEY = "toy-scriptable.tracker";
+const TRACKER_INTERVAL = 5 * MINUTE; // 2つのウィジェットからの重複を防ぐ間隔
+const TRACKER_QUEUE_MAX = 500; // 未送信分の上限。超えたら古いものから捨てる
+let recording = Promise.resolve();
+
+// 設定がなければ null。そのときは何も記録しない
+function loadTracker() {
+  return Keychain.contains(TRACKER_KEY) ? JSON.parse(Keychain.get(TRACKER_KEY)) : null;
+}
+
+function trackPath() {
+  const fm = FileManager.local();
+  return fm.joinPath(fm.libraryDirectory(), "toy-scriptable-track.json");
+}
+
+function loadTrack() {
+  const fm = FileManager.local();
+  try {
+    if (fm.fileExists(trackPath())) return JSON.parse(fm.readString(trackPath()));
+  } catch (error) {
+    console.warn(`未送信の記録を読めないため作り直します: ${error}`);
+  }
+  return { lastAt: 0, queue: [], error: null };
+}
+
+function saveTrack(track) {
+  FileManager.local().writeString(trackPath(), JSON.stringify(track));
+}
+
+async function postLocation(tracker, point) {
+  const request = new Request(tracker.url);
+  request.method = "POST";
+  request.headers = { Authorization: `Bearer ${tracker.token}`, "Content-Type": "application/json" };
+  request.body = JSON.stringify({
+    device_id: tracker.deviceId,
+    latitude: point.lat,
+    longitude: point.lon,
+    ...(point.accuracy >= 0 ? { accuracy: point.accuracy } : {}),
+    recorded_at: new Date(point.at).toISOString(),
+  });
+  request.timeoutInterval = 10;
+  await request.loadString();
+  return request.response.statusCode;
+}
+
+// 失敗してもウィジェットの表示を止めないよう、例外は投げずに track.error に残す
+async function recordLocation(here, force = false) {
+  try {
+    const tracker = loadTracker();
+    if (!tracker) return null;
+    const track = loadTrack();
+    if (force || here.at - track.lastAt >= TRACKER_INTERVAL) {
+      track.queue = [...track.queue, here].slice(-TRACKER_QUEUE_MAX);
+      track.lastAt = here.at;
+      saveTrack(track);
+    }
+    const startedAt = Date.now();
+    track.error = null;
+    // 古い順に送る。長引いたら残りは次回に回す
+    while (track.queue.length && Date.now() - startedAt < 5000) {
+      let status;
+      try {
+        status = await postLocation(tracker, track.queue[0]);
+      } catch (error) {
+        track.error = "送信先に接続できません";
+        break;
+      }
+      if (status !== 201) track.error = status === 401 ? "トークンが違います" : `送信先のエラー (${status})`;
+      // 400 は送り直しても受け付けられないので捨てる
+      if (status !== 201 && status !== 400) break;
+      track.queue.shift();
+      saveTrack(track);
+    }
+    saveTrack(track);
+    return track;
+  } catch (error) {
+    console.warn(`位置を記録できません: ${error}`);
+    return null;
+  }
 }
 
 // ---- 表示する言葉 ----
@@ -493,4 +577,5 @@ async function showApp() {
 
 if (config.runsInWidget) Script.setWidget(buildWidget(await collect(), config.widgetFamily));
 else await showApp();
+await recording;
 Script.complete();

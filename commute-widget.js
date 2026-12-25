@@ -174,7 +174,7 @@ async function currentLocation() {
       throw new Error("位置情報の取得が時間切れです");
     }),
   ]);
-  return { lat: found.latitude, lon: found.longitude, at: Date.now() };
+  return { lat: found.latitude, lon: found.longitude, accuracy: found.horizontalAccuracy, at: Date.now() };
 }
 
 async function fetchPlan(from, to, now) {
@@ -199,6 +199,7 @@ async function collect(param) {
   let staleLocation = false;
   try {
     cache.here = await currentLocation();
+    recording = recordLocation(cache.here);
   } catch (error) {
     console.warn(String(error));
     if (!cache.here) return { views: [], message: "位置情報を取得できません" };
@@ -227,6 +228,89 @@ async function collect(param) {
   }
   saveCache(cache);
   return { views, message: null };
+}
+
+// ---- 位置の記録（2つのウィジェットで同じ内容。直すときは両方直す） ----
+
+const TRACKER_KEY = "toy-scriptable.tracker";
+const TRACKER_INTERVAL = 5 * MINUTE; // 2つのウィジェットからの重複を防ぐ間隔
+const TRACKER_QUEUE_MAX = 500; // 未送信分の上限。超えたら古いものから捨てる
+let recording = Promise.resolve();
+
+// 設定がなければ null。そのときは何も記録しない
+function loadTracker() {
+  return Keychain.contains(TRACKER_KEY) ? JSON.parse(Keychain.get(TRACKER_KEY)) : null;
+}
+
+function trackPath() {
+  const fm = FileManager.local();
+  return fm.joinPath(fm.libraryDirectory(), "toy-scriptable-track.json");
+}
+
+function loadTrack() {
+  const fm = FileManager.local();
+  try {
+    if (fm.fileExists(trackPath())) return JSON.parse(fm.readString(trackPath()));
+  } catch (error) {
+    console.warn(`未送信の記録を読めないため作り直します: ${error}`);
+  }
+  return { lastAt: 0, queue: [], error: null };
+}
+
+function saveTrack(track) {
+  FileManager.local().writeString(trackPath(), JSON.stringify(track));
+}
+
+async function postLocation(tracker, point) {
+  const request = new Request(tracker.url);
+  request.method = "POST";
+  request.headers = { Authorization: `Bearer ${tracker.token}`, "Content-Type": "application/json" };
+  request.body = JSON.stringify({
+    device_id: tracker.deviceId,
+    latitude: point.lat,
+    longitude: point.lon,
+    ...(point.accuracy >= 0 ? { accuracy: point.accuracy } : {}),
+    recorded_at: new Date(point.at).toISOString(),
+  });
+  request.timeoutInterval = 10;
+  await request.loadString();
+  return request.response.statusCode;
+}
+
+// 失敗してもウィジェットの表示を止めないよう、例外は投げずに track.error に残す
+async function recordLocation(here, force = false) {
+  try {
+    const tracker = loadTracker();
+    if (!tracker) return null;
+    const track = loadTrack();
+    if (force || here.at - track.lastAt >= TRACKER_INTERVAL) {
+      track.queue = [...track.queue, here].slice(-TRACKER_QUEUE_MAX);
+      track.lastAt = here.at;
+      saveTrack(track);
+    }
+    const startedAt = Date.now();
+    track.error = null;
+    // 古い順に送る。長引いたら残りは次回に回す
+    while (track.queue.length && Date.now() - startedAt < 5000) {
+      let status;
+      try {
+        status = await postLocation(tracker, track.queue[0]);
+      } catch (error) {
+        track.error = "送信先に接続できません";
+        break;
+      }
+      if (status !== 201) track.error = status === 401 ? "トークンが違います" : `送信先のエラー (${status})`;
+      // 400 は送り直しても受け付けられないので捨てる
+      if (status !== 201 && status !== 400) break;
+      track.queue.shift();
+      saveTrack(track);
+    }
+    saveTrack(track);
+    return track;
+  } catch (error) {
+    console.warn(`位置を記録できません: ${error}`);
+    return null;
+  }
 }
 
 // ---- ウィジェット ----
@@ -390,6 +474,56 @@ async function registerPlace(key) {
   saveCache(cache);
 }
 
+function trackerUrl(text) {
+  const url = (text || "").trim().replace(/\/+$/, "");
+  if (!/^https:\/\/[^\s/]+/.test(url) || /\s/.test(url)) return null;
+  return url.endsWith("/locations") ? url : `${url}/locations`;
+}
+
+function trackerStatus() {
+  if (!loadTracker()) return "オフ";
+  const { queue, error } = loadTrack();
+  return ["オン", queue.length && `未送信 ${queue.length}件`, error].filter(Boolean).join("・");
+}
+
+async function configureTracker() {
+  const old = loadTracker();
+  const input = new Alert();
+  input.title = "位置の記録";
+  input.message =
+    "ウィジェットの更新時に、現在地を own_tracker へ送ります。URL とトークンはこの iPhone の Keychain に保存します。";
+  input.addTextField("https://…/locations", old ? old.url : "");
+  input.addSecureTextField("トークン", old ? old.token : "");
+  input.addTextField("端末名", old ? old.deviceId : "my-iphone");
+  input.addAction("保存して試しに送る");
+  if (old) input.addDestructiveAction("記録を止める");
+  input.addCancelAction("キャンセル");
+  const choice = await input.presentAlert();
+  if (choice === -1) return;
+  if (choice === 1) {
+    Keychain.remove(TRACKER_KEY);
+    saveTrack({ lastAt: 0, queue: [], error: null });
+    await notify("記録を止めました", "未送信の記録も消しました。送信済みの記録はサーバーに残ります。");
+    return;
+  }
+
+  const url = trackerUrl(input.textFieldValue(0));
+  const token = input.textFieldValue(1).trim();
+  const deviceId = input.textFieldValue(2).trim();
+  if (!url || !token || !deviceId || deviceId.length > 128) {
+    await notify("設定を保存できません", "https:// で始まる URL、トークン、端末名（128文字以内）を入力してください。");
+    return;
+  }
+  Keychain.set(TRACKER_KEY, JSON.stringify({ url, token, deviceId }));
+  try {
+    const track = await recordLocation(await currentLocation(), true);
+    const failed = !track || track.error;
+    await notify(failed ? "送信できませんでした" : "送信できました", failed ? (track && track.error) || "" : trackerStatus());
+  } catch (error) {
+    await notify("位置情報を取得できません", String(error));
+  }
+}
+
 function addRow(table, title, subtitle, onSelect) {
   const row = new UITableRow();
   row.height = subtitle ? 60 : 44;
@@ -431,6 +565,10 @@ async function showApp() {
         await refresh();
       });
     }
+    addRow(table, "位置の記録", trackerStatus(), async () => {
+      await configureTracker();
+      await refresh();
+    });
     addRow(table, "ウィジェットを試し表示（小）", null, () => buildWidget(data, "small").presentSmall());
     addRow(table, "ウィジェットを試し表示（中）", null, () => buildWidget(data, "medium").presentMedium());
     addRow(table, "データの出典: Transitous", "時刻は公式の案内でも確認してください", () => Safari.open(SOURCES_URL));
@@ -447,4 +585,5 @@ if (config.runsInWidget) {
 } else {
   await showApp();
 }
+await recording;
 Script.complete();
