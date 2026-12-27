@@ -242,7 +242,8 @@ async function updateLastTrain(cache, home, now) {
   const deadline = lastTrainDeadline(now);
   const old = cache.last;
   const sameNight = old && old.deadline === deadline && old.home === JSON.stringify(home);
-  if (sameNight && now - old.fetchedAt < HOUR && distanceMeters(old.here, cache.here) < 300) return false;
+  const sameRoute = sameNight && distanceMeters(old.here, cache.here) < 300;
+  if (sameRoute && now - old.fetchedAt < HOUR) return false;
   try {
     const plan = await fetchJson(
       buildUrl(TRANSIT_URL, {
@@ -258,7 +259,7 @@ async function updateLastTrain(cache, home, now) {
     return false;
   } catch (error) {
     console.warn(String(error));
-    if (!sameNight) cache.last = null;
+    if (!sameRoute) cache.last = null;
     return true;
   }
 }
