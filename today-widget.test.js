@@ -239,3 +239,12 @@ test("実際の応答を表示できる", { skip: !process.env.LIVE }, async () 
   assert.ok(env.texts.some((t) => /°/.test(t)));
   assert.ok(env.texts.some((t) => t.includes("終電")));
 });
+
+test("移動後に終電の取得に失敗しても、移動前の出発時刻を表示しない", async () => {
+  const { cache } = await run(BASE);
+  const env = await run({
+    ...BASE, cache, now: NOW + 15 * MINUTE,
+    here: { lat: 35.70, lon: 139.77 }, plan: new Error("offline"),
+  });
+  assert.deepEqual(env.texts.filter((text) => text.includes("終電")), ["終電を取得できません"]);
+});
